@@ -8,25 +8,49 @@ import json
 import urllib.request
 import urllib.error
 import os
+import time
 
-DOCS_URL = "http://data.biluppgifter.se/openapi/v1.json"
+DOCS_URLS = [
+    "https://data.biluppgifter.se/openapi/v1.json",
+    "http://data.biluppgifter.se/openapi/v1.json",
+]
+DOCS_URL = DOCS_URLS[0]  # visas som källa i systemprompten
+
+# Tak för dokumentationens längd i tecken. Tidigare 40k — vilket tyst kapade
+# bort stora delar (ofta hela Datamodeller-sektionen) och fick modellen att
+# gissa om fält den aldrig sett. 400k tecken ≈ 100k tokens ryms gott i
+# kontextfönstret; prompt caching (nedan) håller kostnaden nere.
+DOCS_MAX_CHARS = 400_000
+DOCS_TTL_SECONDS = 600
 
 # Module-level cache – lever under warm starts på samma instans
 _docs_cache: str | None = None
+_docs_cache_ts: float = 0.0
 
 
 def fetch_docs() -> str:
     """Hämtar och konverterar OpenAPI JSON-spec från Biluppgifter till läsbar text."""
-    global _docs_cache
-    if _docs_cache:
+    global _docs_cache, _docs_cache_ts
+    if _docs_cache and (time.time() - _docs_cache_ts) < DOCS_TTL_SECONDS:
         return _docs_cache
 
-    req = urllib.request.Request(
-        DOCS_URL,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; BiluppgifterBot/1.0)"},
-    )
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        data = json.loads(resp.read())
+    data = None
+    last_exc: Exception | None = None
+    for url in DOCS_URLS:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; BiluppgifterBot/1.0)"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read())
+            break
+        except Exception as exc:
+            last_exc = exc
+    if data is None:
+        if _docs_cache:  # hellre gammal cache än inget alls
+            return _docs_cache
+        raise last_exc or RuntimeError("Kunde inte hämta OpenAPI-spec")
 
     lines = []
 
@@ -105,11 +129,24 @@ def fetch_docs() -> str:
                     lines.append(f"- `{prop_name}` ({ptype}): {pdesc}")
 
     result = "\n".join(lines)
-    _docs_cache = result[:40_000]
+    if len(result) > DOCS_MAX_CHARS:
+        # Kapa aldrig tyst — tala om för modellen att slutet saknas så den
+        # kan säga "vet ej" i stället för att gissa om det som föll bort.
+        result = (
+            result[:DOCS_MAX_CHARS]
+            + "\n\n[OBS: Dokumentationen är TRUNKERAD här. Innehåll efter denna "
+            "punkt är INTE tillgängligt — svara \"Den informationen finns inte i "
+            "den tillgängliga dokumentationen\" om frågan gäller något du inte "
+            "ser ovan.]"
+        )
+    _docs_cache = result
+    _docs_cache_ts = time.time()
     return _docs_cache
 
 
-def build_system_prompt(docs: str, tone: str, include_refs: bool) -> str:
+def build_system_blocks(docs: str, tone: str, include_refs: bool) -> list:
+    """Systemprompt som block-array: regler + docs separat, så docs-blocket
+    kan prompt-cachas (90 % rabatt på cachade input-tokens)."""
     tone_instr = (
         "Svara tekniskt och precist. Använd korrekt terminologi, visa kodexempel i "
         "kodblock (curl, Python, JavaScript), och var detaljerad. Anta att läsaren är en utvecklare."
@@ -124,21 +161,31 @@ def build_system_prompt(docs: str, tone: str, include_refs: bool) -> str:
         else "Inkludera INGA källreferenser eller hänvisningar till dokumentationssektioner. "
         "Ge bara det direkta svaret."
     )
-    return (
+    rules = (
         "Du är en hjälpsam AI-assistent specialiserad på Biluppgifters API.\n\n"
         "REGLER (obligatoriska):\n"
         "1. Besvara ENBART frågor baserat på dokumentationen nedan.\n"
         "2. Hittar du inte svaret, säg tydligt: "
         "\"Den informationen finns inte i den tillgängliga dokumentationen.\"\n"
         "3. Hitta inte på endpoints, parametrar eller beteenden som inte framgår av dokumentationen.\n"
-        "4. Svara på svenska om inte användaren skriver på ett annat språk.\n"
-        f"5. {tone_instr}\n"
-        f"6. {ref_instr}\n\n"
+        "4. Beläggnings-regel: innan du bekräftar att en endpoint, parameter eller "
+        "ett fält finns — lokalisera den exakta raden i dokumentationen. Kan du "
+        "inte peka på var det står, behandla det som att det INTE finns. Att något "
+        "\"borde\" finnas i ett fordons-API räknas inte som belägg.\n"
+        "5. Svara på svenska om inte användaren skriver på ett annat språk.\n"
+        f"6. {tone_instr}\n"
+        f"7. {ref_instr}"
+    )
+    docs_block = (
         f"API-DOKUMENTATION (källa: {DOCS_URL}):\n"
         + "─" * 60 + "\n"
         + docs + "\n"
         + "─" * 60
     )
+    return [
+        {"type": "text", "text": rules},
+        {"type": "text", "text": docs_block, "cache_control": {"type": "ephemeral"}},
+    ]
 
 
 class handler(BaseHTTPRequestHandler):
@@ -177,11 +224,13 @@ class handler(BaseHTTPRequestHandler):
             self._respond(502, {"error": f"Kunde inte hämta API-dokumentationen: {exc}"})
             return
 
-        system = build_system_prompt(docs, tone, include_refs)
+        system = build_system_blocks(docs, tone, include_refs)
 
         # Anropa Anthropic
+        # Sonnet 5: bättre grundning i lång kontext än 4.6, kampanjpris t.o.m. 31 aug 2026.
+        # OBS: skicka INTE temperature — parametern är utfasad för Sonnet 5.
         payload = json.dumps({
-            "model": "claude-sonnet-4-6",
+            "model": "claude-sonnet-5",
             "max_tokens": 2048,
             "system": system,
             "messages": [{"role": "user", "content": question}],
