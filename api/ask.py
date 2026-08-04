@@ -250,7 +250,16 @@ class handler(BaseHTTPRequestHandler):
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 result = json.loads(resp.read())
-            answer = result["content"][0]["text"]
+            # Sonnet 5 kan returnera flera content-block (t.ex. thinking + text).
+            # Plocka ut alla textblock i stället för att blint läsa [0]["text"].
+            answer = "\n".join(
+                block.get("text", "")
+                for block in result.get("content", [])
+                if block.get("type") == "text"
+            ).strip()
+            if not answer:
+                self._respond(500, {"error": "Tomt svar från modellen."})
+                return
             self._respond(200, {"answer": answer})
 
         except urllib.error.HTTPError as exc:
