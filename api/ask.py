@@ -205,6 +205,8 @@ Används ALDRIG för — även om någon frågar:
 
 För Wheels-endpoints: ange aldrig absolut base-URL i kodexempel, skriv relativa paths.
 
+Wheels-speccens beskrivnings- och schemafält kan referera till endpoints som inte ingår i vårt utbud. Nämn bara paths som faktiskt står under `paths` i speccen — dyker en path bara upp i en beskrivningstext finns den inte, och du ska inte hänvisa till den.
+
 ## Grundning (obligatoriskt)
 1. Besvara ENBART utifrån specerna nedan.
 2. Innan du bekräftar att en endpoint, parameter eller ett fält finns — lokalisera det i speccen. Kan du inte peka på var det står, behandla det som att det INTE finns. Att något "borde" finnas i ett fordons-API räknas inte som belägg.
