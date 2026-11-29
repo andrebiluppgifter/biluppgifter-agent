@@ -17,11 +17,24 @@ import urllib.error
 import urllib.request
 
 # ── Huvudspec ──────────────────────────────────────────────────────────────
-DOCS_URLS = [
-    "https://data.biluppgifter.se/openapi/v1.json",
-    "http://data.biluppgifter.se/openapi/v1.json",
-]
-DOCS_URL = DOCS_URLS[0]  # visas som källa i systemprompten
+# API-version väljs i sidan (v1/v2/v3) och skickas som apiVersion.
+API_VERSIONS = (1, 2, 3)
+DEFAULT_API_VERSION = 3
+
+
+def parse_api_version(value) -> int:
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_API_VERSION
+    return v if v in API_VERSIONS else DEFAULT_API_VERSION
+
+
+def docs_urls(version: int) -> list:
+    return [
+        f"https://data.biluppgifter.se/openapi/v{version}.json",
+        f"http://data.biluppgifter.se/openapi/v{version}.json",
+    ]
 
 # ── Wheels-modulen (extern leverantör — namnet ska INTE läcka) ─────────────
 # Speccen kommer från en underleverantör. Vi paketerar den som "Biluppgifter
@@ -38,7 +51,7 @@ SPEC_FETCH_TIMEOUT = 10
 SPEC_WARN_CHARS = 600_000
 
 # Module-level cache – lever under warm starts på samma instans
-_docs_cache: dict = {"data": None, "ts": 0.0, "source": None}
+_docs_caches: dict = {}  # version -> {"data", "ts", "source"}
 _wheels_cache: dict = {"data": None, "ts": 0.0}
 
 # ── Lätt skördeskydd ───────────────────────────────────────────────────────
@@ -65,7 +78,7 @@ def _get(url: str, timeout: int = SPEC_FETCH_TIMEOUT) -> str:
         return resp.read().decode("utf-8", errors="replace")
 
 
-def fetch_docs() -> dict:
+def fetch_docs(version: int) -> dict:
     """Hämtar huvudspeccen som RÅ JSON-text.
 
     Tidigare byggdes JSON:en om till en kondenserad textsammanfattning. Den
@@ -75,11 +88,12 @@ def fetch_docs() -> dict:
     Nu skickas speccen som den är, precis som i api-assistant.
     """
     now = time.time()
+    _docs_cache = _docs_caches.setdefault(version, {"data": None, "ts": 0.0, "source": None})
     if _docs_cache["data"] and (now - _docs_cache["ts"]) < SPEC_TTL_SECONDS:
         return {"spec": _docs_cache["data"], "cached": True, "stale": False}
 
     last_exc: Exception | None = None
-    for url in DOCS_URLS:
+    for url in docs_urls(version):
         try:
             text = _get(url)
             if len(text) > SPEC_WARN_CHARS:
@@ -221,7 +235,8 @@ Wheels-speccens beskrivnings- och schemafält kan referera till endpoints som in
 - Priser, utlämning av API-nycklar, sekretess- och avtalsfrågor → hänvisa till sales@biluppgifter.se. Allt tekniskt svarar du gärna på själv."""
 
 
-def build_system_blocks(docs: dict, wheels: dict | None, tone: str, include_refs: bool) -> list:
+def build_system_blocks(docs: dict, wheels: dict | None, tone: str, include_refs: bool,
+                        version: int = DEFAULT_API_VERSION) -> list:
     """Systemprompt som block-array: regler och specer separat, så spec-blocken
     kan prompt-cachas (90 % rabatt på cachade input-tokens)."""
     tone_instr = (
@@ -241,11 +256,17 @@ def build_system_blocks(docs: dict, wheels: dict | None, tone: str, include_refs
     )
 
     blocks = [
-        {"type": "text", "text": f"{BASE_RULES}\n\n## Ton\n{tone_instr}\n\n## Referenser\n{ref_instr}"},
+        {"type": "text", "text": (
+            f"{BASE_RULES}\n\n## Vald API-version: v{version}\n"
+            f"Användaren har valt version {version} av Biluppgifters API (`/api/v{version}/...`). "
+            f"Huvudspecen nedan är `openapi/v{version}.json`. Svara bara utifrån den versionen "
+            "och nämn inte endpoints från andra versioner."
+            f"\n\n## Ton\n{tone_instr}\n\n## Referenser\n{ref_instr}"
+        )},
         {
             "type": "text",
             "text": (
-                f"# Biluppgifter API — huvudspec (live OpenAPI v1.json, källa: {DOCS_URL})\n\n"
+                f"# Biluppgifter API — huvudspec (live OpenAPI v{version}.json, källa: {docs_urls(version)[0]})\n\n"
                 f"Hämtad serversidan ({'cached' if docs['cached'] else 'fresh'}"
                 f"{', stale' if docs['stale'] else ''}). Använd endast denna spec för "
                 "fordons-, ägar- och historikfrågor.\n\n"
@@ -337,6 +358,7 @@ class handler(BaseHTTPRequestHandler):
         question = str(body.get("question", "")).strip()
         tone = "curious" if body.get("tone") == "curious" else "technical"
         include_refs = bool(body.get("includeRefs", True))
+        api_version = parse_api_version(body.get("apiVersion"))
 
         if not question:
             self._respond(400, {"error": "Fråga saknas."})
@@ -351,7 +373,7 @@ class handler(BaseHTTPRequestHandler):
         # ── Hämta båda specerna parallellt så latensen inte staplas ────────
         try:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                docs_future = pool.submit(fetch_docs)
+                docs_future = pool.submit(fetch_docs, api_version)
                 wheels_future = pool.submit(fetch_wheels_spec)
                 docs = docs_future.result()
                 wheels = wheels_future.result()
@@ -360,12 +382,12 @@ class handler(BaseHTTPRequestHandler):
             return
 
         print(
-            f"huvudspec: {len(docs['spec'])} tecken, cached={docs['cached']} | "
+            f"api v{api_version} | huvudspec: {len(docs['spec'])} tecken, cached={docs['cached']} | "
             f"wheels: {len(wheels['spec']) if wheels else 0} tecken, "
             f"{'cached=' + str(wheels['cached']) if wheels else 'otillgänglig'}"
         )
 
-        system = build_system_blocks(docs, wheels, tone, include_refs)
+        system = build_system_blocks(docs, wheels, tone, include_refs, api_version)
 
         # ── Anropa Anthropic ───────────────────────────────────────────────
         # Sonnet 5: bättre grundning i lång kontext än 4.6, vilket väger tungt
