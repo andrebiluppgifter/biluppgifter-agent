@@ -528,6 +528,15 @@
         </div>
 
         <div class="option-group">
+          <span class="field-label">API-version</span>
+          <div class="pill-group" id="verSwitch" role="group" aria-label="API-version">
+            <label class="pill" data-v="1" onclick="selectApiVersion(1)"><input type="radio" name="apiVersion" value="1" />v1</label>
+            <label class="pill" data-v="2" onclick="selectApiVersion(2)"><input type="radio" name="apiVersion" value="2" />v2</label>
+            <label class="pill" data-v="3" onclick="selectApiVersion(3)"><input type="radio" name="apiVersion" value="3" />v3</label>
+          </div>
+        </div>
+
+        <div class="option-group">
           <span class="field-label">Källreferenser</span>
           <label class="toggle-row">
             <div class="switch">
@@ -571,6 +580,26 @@
 
   let currentTone = 'technical';
 
+  // API-version (v1/v2/v3): skickas som apiVersion, servern hämtar openapi/v{N}.json.
+  const API_VERSIONS = [1, 2, 3];
+  const DEFAULT_API_VERSION = 3;
+  let apiVersion = DEFAULT_API_VERSION;
+  try {
+    const saved = parseInt(localStorage.getItem('bil_api_version'), 10);
+    if (API_VERSIONS.includes(saved)) apiVersion = saved;
+  } catch (e) {}
+
+  function selectApiVersion(value) {
+    apiVersion = value;
+    try { localStorage.setItem('bil_api_version', String(value)); } catch (e) {}
+    document.querySelectorAll('#verSwitch .pill').forEach(function (p) {
+      const on = Number(p.dataset.v) === value;
+      p.classList.toggle('active', on);
+      p.querySelector('input').checked = on;
+    });
+  }
+  selectApiVersion(apiVersion);
+
   function selectTone(value) {
     currentTone = value;
     document.getElementById('pill-technical').classList.toggle('active', value === 'technical');
@@ -593,6 +622,7 @@
   async function askQuestion() {
     const question = document.getElementById('question').value.trim();
     const includeRefs = document.getElementById('includeRefs').checked;
+    const usedVersion = apiVersion;
 
     if (!question) {
       showError('Skriv in en fråga för att fortsätta.');
@@ -611,6 +641,7 @@
           question,
           tone: currentTone,
           includeRefs,
+          apiVersion: usedVersion,
         }),
       });
 
@@ -629,6 +660,7 @@
 
       showResponse(`
         <div class="badge-row">
+          <span class="badge">API v${usedVersion}</span>
           <span class="badge">${toneBadge}</span>
           ${refBadge}
         </div>
