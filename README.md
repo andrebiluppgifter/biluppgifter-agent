@@ -84,4 +84,4 @@ Behövs hårdare skydd är nästa steg en delad hemlighet mellan frontend och fu
 
 ## Timeouts
 
-`maxDuration` är 60 s. Spec-hämtningen har 10 s per spec (parallellt) och Anthropic-anropet 40 s, så funktionen hinner returnera sitt eget felmeddelande i stället för att kapas av plattformen.
+`maxDuration` är 300 s. Spec-hämtningen har 10 s per spec (parallellt). Svaret från Anthropic streamas (`"stream": true`): varje läsning får vänta högst 60 s (`ANTHROPIC_READ_TIMEOUT`) och hela svaret högst 270 s (`ANTHROPIC_TOTAL_TIMEOUT`), så funktionen hinner returnera sitt eget felmeddelande (504) i stället för att kapas av plattformen. Tidigare väntade funktionen högst 40 s på hela svaret, och långa svar (Nyfiket, v3, källreferenser) föll på "The read operation timed out".
