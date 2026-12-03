@@ -45,6 +45,15 @@ WHEELS_SPEC_URL = "https://api.xevato.se/swagger.php"
 SPEC_TTL_SECONDS = 600
 SPEC_FETCH_TIMEOUT = 10
 
+# ── Tidsgränser för Claude-anropet ─────────────────────────────────────────
+# Svaret streamas från Anthropic, så tidsgränsen per läsning gäller tystnad
+# mellan bitarna, inte hela svaret. Långa svar (Nyfiket + v3 + referenser)
+# tar ofta över 40 s och föll tidigare på "The read operation timed out".
+# Totalgränsen ligger under vercel.json:s maxDuration (300 s) så att vi hinner
+# svara med eget felmeddelande i stället för att kapas av plattformen.
+ANTHROPIC_READ_TIMEOUT = int(os.environ.get("ANTHROPIC_READ_TIMEOUT", "60"))
+ANTHROPIC_TOTAL_TIMEOUT = int(os.environ.get("ANTHROPIC_TOTAL_TIMEOUT", "270"))
+
 # Vi kapar INTE längre speccerna. Den gamla teckengränsen tog bort de svenska
 # schemana som ligger sist i filen, vilket var huvudorsaken till hallucinerade
 # fältnamn. Prompt caching håller kostnaden nere i stället.
@@ -322,6 +331,44 @@ def rate_limit_exceeded(ip: str) -> bool:
 #  Handler
 # ══════════════════════════════════════════════════════════════════════════
 
+class AnthropicStreamError(Exception):
+    pass
+
+
+def stream_answer(req) -> tuple:
+    """Läser Anthropics SSE-ström och returnerar (text, stop_reason).
+    Bara textblock tas med (Sonnet 5 kan även ge t.ex. thinking-block)."""
+    deadline = time.monotonic() + ANTHROPIC_TOTAL_TIMEOUT
+    parts = []
+    stop_reason = None
+    with urllib.request.urlopen(req, timeout=ANTHROPIC_READ_TIMEOUT) as resp:
+        for raw in resp:
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"svaret tog mer än {ANTHROPIC_TOTAL_TIMEOUT} s"
+                )
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            try:
+                event = json.loads(line[5:].strip())
+            except ValueError:
+                continue
+            etype = event.get("type")
+            if etype == "content_block_delta":
+                delta = event.get("delta", {})
+                if delta.get("type") == "text_delta":
+                    parts.append(delta.get("text", ""))
+            elif etype == "message_delta":
+                stop_reason = event.get("delta", {}).get("stop_reason") or stop_reason
+            elif etype == "error":
+                msg = event.get("error", {}).get("message", "okänt fel i strömmen")
+                raise AnthropicStreamError(msg)
+            elif etype == "message_stop":
+                break
+    return "".join(parts).strip(), stop_reason
+
+
 class handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
@@ -396,6 +443,7 @@ class handler(BaseHTTPRequestHandler):
         payload = json.dumps({
             "model": "claude-sonnet-5",
             "max_tokens": 4096,
+            "stream": True,
             "system": system,
             "messages": [{"role": "user", "content": question}],
         }).encode()
@@ -412,22 +460,20 @@ class handler(BaseHTTPRequestHandler):
         )
 
         try:
-            # 40 s ryms under vercel.json:s maxDuration 60 tillsammans med
-            # spec-hämtningens 10 s, så vi hinner returnera vårt eget felmeddelande
-            # i stället för att kapas av plattformen.
-            with urllib.request.urlopen(req, timeout=40) as resp:
-                result = json.loads(resp.read())
-            # Sonnet 5 kan returnera flera content-block (t.ex. thinking + text).
-            # Plocka ut alla textblock i stället för att blint läsa [0]["text"].
-            answer = "\n".join(
-                block.get("text", "")
-                for block in result.get("content", [])
-                if block.get("type") == "text"
-            ).strip()
+            answer, stop_reason = stream_answer(req)
+            if stop_reason == "max_tokens":
+                print("Svaret kapades vid max_tokens")
             if not answer:
                 self._respond(500, {"error": "Tomt svar från modellen."})
                 return
             self._respond(200, {"answer": answer})
+
+        except TimeoutError as exc:
+            print(f"Tidsgräns: {exc}")
+            self._respond(504, {
+                "error": "Svaret tog för lång tid. Försök igen, gärna med en "
+                         "smalare fråga eller utan källreferenser."
+            })
 
         except urllib.error.HTTPError as exc:
             try:
@@ -437,6 +483,10 @@ class handler(BaseHTTPRequestHandler):
                 msg = f"HTTP {exc.code}"
             print(f"Anthropic-fel: {msg}")
             self._respond(500, {"error": f"Anthropic-fel: {msg}"})
+
+        except AnthropicStreamError as exc:
+            print(f"Anthropic-fel: {exc}")
+            self._respond(500, {"error": f"Anthropic-fel: {exc}"})
 
         except Exception as exc:
             print(f"Oväntat fel: {exc}")
